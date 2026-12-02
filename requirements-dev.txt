@@ -1,0 +1,5 @@
+# Development / test dependencies for the MySwitch Home Assistant integration.
+# Pinned to the Home Assistant version this integration is developed against.
+homeassistant==2026.11.3
+pytest-homeassistant==2026.11.3
+ruff>=0.17.3

@@ -1,0 +1,12 @@
+set_device_name:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: my_switch
+    name:
+      required: true
+      example: "Boiler"
+      selector:
+        text:

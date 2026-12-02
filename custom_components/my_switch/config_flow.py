@@ -1,0 +1,330 @@
+"""Config flow for the MySwitch (KH) integration.
+
+The manual flow scans the MQTT broker for MySwitch devices instead of
+asking the user for a serial number: the firmware publishes ``info/tx``
+and ``config/rx`` as *retained* messages, so a brief wildcard subscription
+reveals every device registered on the broker. If a device's retained
+messages are missing from the broker, the non-retained ``keepalive``
+topic (published by every live device every 30 seconds) is scanned too,
+which is why the scan window is longer than the firmware keepalive
+interval. The serial is carried in the topic itself, so all three sources
+work. A manual serial entry remains as a fallback for devices that are
+not (yet) publishing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import Callable
+
+import voluptuous as vol
+from homeassistant.components import mqtt
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.core import callback
+from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
+
+from .const import (
+    CONF_CONFIG_BOOTSTRAP_DONE,
+    CONF_DEVICE_SELECT,
+    CONF_SERIAL,
+    DEFAULT_AVAILABILITY_TIMEOUT,
+    DEFAULT_CONFIG_BOOTSTRAP,
+    DOMAIN,
+    FIRMWARE_KEEPALIVE_SECONDS,
+    MAX_AVAILABILITY_TIMEOUT,
+    MIN_AVAILABILITY_TIMEOUT,
+    MQTT_QOS,
+    OPT_AVAILABILITY_TIMEOUT,
+    OPT_CONFIG_BOOTSTRAP,
+    SERIAL_PATTERN,
+    TOPIC_CONFIG_DISCOVERY,
+    TOPIC_DISCOVERY,
+    TOPIC_KEEPALIVE_DISCOVERY,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+# The select option that sends the user to the manual serial step.
+_MANUAL = "manual"
+
+# How long to listen for retained messages: settle briefly after the first
+# *retained* hit (all retained messages for a wildcard subscription arrive
+# within a few milliseconds). If only non-retained keepalive traffic
+# arrives, listen until the timeout, which is longer than one full
+# firmware keepalive cycle so a live device is guaranteed to be caught.
+_SCAN_SETTLE_SECONDS = 1.5
+_SCAN_TIMEOUT_SECONDS = FIRMWARE_KEEPALIVE_SECONDS + 5
+
+
+def _serial_from_topic(topic: str) -> str | None:
+    """Extract the serial from a my_switch_kh/<serial>/.../... topic."""
+    parts = topic.split("/")
+    if len(parts) >= 3:
+        serial = parts[1].upper()
+        if re.fullmatch(SERIAL_PATTERN, serial):
+            return serial
+    return None
+
+
+def _select_schema(serials: list[str]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(CONF_DEVICE_SELECT): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        SelectOptionDict(value=serial, label=f"MySwitch {serial}")
+                        for serial in serials
+                    ]
+                    + [
+                        SelectOptionDict(
+                            value=_MANUAL,
+                            label="Enter serial manually",
+                        )
+                    ],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            )
+        }
+    )
+
+
+_MANUAL_SCHEMA = vol.Schema({vol.Required(CONF_SERIAL): cv.string})
+
+
+class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle manual setup (broker scan) plus MQTT auto-discovery."""
+
+    def __init__(self) -> None:
+        self._scan_task: asyncio.Task | None = None
+
+    async def async_step_user(
+        self, user_input: dict[str, str] | None = None
+    ) -> FlowResult:
+        """Scan the broker for devices, then hand over to the picker."""
+        if not mqtt.mqtt_config_entry_enabled(self.hass):
+            return self.async_abort(reason="mqtt_not_setup")
+
+        if self._scan_task is None:
+            self._scan_task = self.hass.async_create_task(self._async_scan_broker())
+            return self.async_show_progress(
+                step_id="user",
+                progress_action="scanning_broker",
+                progress_task=self._scan_task,
+            )
+
+        if self._scan_task.done():
+            if exception := self._scan_task.exception():
+                _LOGGER.warning("Broker scan failed: %s", exception, exc_info=exception)
+            return self.async_show_progress_done(next_step_id="user_select")
+
+        # Task still running: keep showing progress.
+        return self.async_show_progress(
+            step_id="user",
+            progress_action="scanning_broker",
+            progress_task=self._scan_task,
+        )
+
+    async def async_step_user_select(
+        self, user_input: dict[str, str] | None = None
+    ) -> FlowResult:
+        """Offer the found devices, or fall back to manual entry."""
+        if user_input is not None:
+            if user_input[CONF_DEVICE_SELECT] == _MANUAL:
+                return self.async_show_form(
+                    step_id="user_manual", data_schema=_MANUAL_SCHEMA
+                )
+            serial = user_input[CONF_DEVICE_SELECT]
+            await self.async_set_unique_id(serial)
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(
+                title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
+            )
+
+        serials = self.context.get("scan_serials", [])
+        if not serials:
+            return self.async_show_form(
+                step_id="user_manual", data_schema=_MANUAL_SCHEMA
+            )
+        return self.async_show_form(
+            step_id="user_select", data_schema=_select_schema(serials)
+        )
+
+    async def async_step_user_manual(
+        self, user_input: dict[str, str] | None = None
+    ) -> FlowResult:
+        """Fallback: enter the serial by hand."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            serial = re.sub(r"[\s:.-]", "", user_input[CONF_SERIAL]).upper()
+            if not re.fullmatch(SERIAL_PATTERN, serial):
+                errors["base"] = "invalid_serial"
+            else:
+                await self.async_set_unique_id(serial)
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
+                )
+        return self.async_show_form(
+            step_id="user_manual", data_schema=_MANUAL_SCHEMA, errors=errors
+        )
+
+    async def _async_scan_broker(self) -> None:
+        """Collect serials from retained info/tx, config/rx, and keepalive.
+
+        Retained topics (info/tx, config/rx) are delivered instantly on
+        subscribe, so the scan settles shortly after the first retained
+        hit. The keepalive topic is not retained: every live device
+        publishes to it once every FIRMWARE_KEEPALIVE_SECONDS (30 s), so if
+        the retained messages are absent from the broker the scan waits a
+        full keepalive cycle instead of giving up early.
+        """
+        serials: set[str] = set()
+        unsubscribers: list[Callable[[], None]] = []
+        loop = self.hass.loop
+        first_retained_seen: float | None = None
+
+        @callback
+        def _on_message(msg: mqtt.ReceiveMessage) -> None:
+            nonlocal first_retained_seen
+            topic = str(msg.topic)
+            serial = _serial_from_topic(topic)
+            if serial is None:
+                return
+            serials.add(serial)
+            if (
+                topic.endswith(("/info/tx", "/config/rx"))
+                and first_retained_seen is None
+            ):
+                first_retained_seen = loop.time()
+
+        for topic in (
+            TOPIC_DISCOVERY,
+            TOPIC_CONFIG_DISCOVERY,
+            TOPIC_KEEPALIVE_DISCOVERY,
+        ):
+            # async_subscribe is awaitable: await it, then call the returned
+            # unsubscribe callback to detach.
+            unsubscribers.append(
+                await mqtt.async_subscribe(self.hass, topic, _on_message, qos=MQTT_QOS)
+            )
+
+        start = loop.time()
+        try:
+            while True:
+                now = loop.time()
+                if (
+                    first_retained_seen is not None
+                    and now - first_retained_seen >= _SCAN_SETTLE_SECONDS
+                ):
+                    break
+                if now - start >= _SCAN_TIMEOUT_SECONDS:
+                    break
+                await asyncio.sleep(0.2)
+        finally:
+            for unsub in unsubscribers:
+                unsub()
+
+        known = {
+            entry.unique_id.upper()
+            for entry in self._async_current_entries(include_ignore=True)
+            if entry.unique_id
+        }
+        self.context["scan_serials"] = sorted(serials - known)
+
+    async def async_step_discovery(
+        self, data: dict[str, str] | None = None
+    ) -> FlowResult:
+        """A device announced itself on my_switch_kh/+/info/tx."""
+        serial = (data or {}).get(CONF_SERIAL, "")
+        if not re.fullmatch(SERIAL_PATTERN, serial):
+            return self.async_abort(reason="invalid_serial")
+        self.context["serial"] = serial
+        await self.async_set_unique_id(serial)
+        self._abort_if_unique_id_configured()
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            description_placeholders={"serial": serial},
+        )
+
+    async def async_step_discovery_confirm(
+        self, user_input: dict[str, str] | None = None
+    ) -> FlowResult:
+        """Let the user confirm the auto-discovered device."""
+        if user_input is not None:
+            serial = self.context["serial"]
+            return self.async_create_entry(
+                title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
+            )
+        return self.async_show_form(
+            step_id="discovery_confirm",
+            description_placeholders={"serial": self.context["serial"]},
+        )
+
+    @staticmethod
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        """Return the options flow for an existing entry."""
+        return MySwitchOptionsFlow()
+
+
+class MySwitchOptionsFlow(OptionsFlow):
+    """Handle availability-timeout / config-bootstrap options."""
+
+    async def async_step_init(
+        self, user_input: dict[str, object] | None = None
+    ) -> FlowResult:
+        """Show and commit the options form."""
+        entry = self.config_entry
+        if user_input is not None:
+            # Re-enabling the bootstrap makes the integration reseed the
+            # device configuration on the next reload.
+            if user_input[OPT_CONFIG_BOOTSTRAP] and not bool(
+                entry.options.get(OPT_CONFIG_BOOTSTRAP, DEFAULT_CONFIG_BOOTSTRAP)
+            ):
+                new_data = {**entry.data, CONF_CONFIG_BOOTSTRAP_DONE: False}
+                self.hass.config_entries.async_update_entry(entry, data=new_data)
+            return self.async_create_entry(
+                data={
+                    OPT_AVAILABILITY_TIMEOUT: user_input[OPT_AVAILABILITY_TIMEOUT],
+                    OPT_CONFIG_BOOTSTRAP: user_input[OPT_CONFIG_BOOTSTRAP],
+                }
+            )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        OPT_AVAILABILITY_TIMEOUT,
+                        default=int(
+                            entry.options.get(
+                                OPT_AVAILABILITY_TIMEOUT,
+                                DEFAULT_AVAILABILITY_TIMEOUT,
+                            )
+                        ),
+                    ): vol.All(
+                        int,
+                        vol.Range(
+                            min=MIN_AVAILABILITY_TIMEOUT,
+                            max=MAX_AVAILABILITY_TIMEOUT,
+                        ),
+                    ),
+                    vol.Required(
+                        OPT_CONFIG_BOOTSTRAP,
+                        default=bool(
+                            entry.options.get(
+                                OPT_CONFIG_BOOTSTRAP,
+                                DEFAULT_CONFIG_BOOTSTRAP,
+                            )
+                        ),
+                    ): cv.boolean,
+                }
+            ),
+        )
