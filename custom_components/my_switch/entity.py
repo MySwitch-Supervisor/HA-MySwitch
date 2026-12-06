@@ -50,9 +50,6 @@ class MySwitchEntity(CoordinatorEntity):
         self.data: MySwitchData = coordinator.data
         self._attr_name = name
         self._attr_unique_id = f"{coordinator.data.serial}-{key}"
-        # Set by dynamic platforms so the resync knows what manages them.
-        self.dynamic_platform: str | None = None
-        self.dynamic_id: int = 0
 
     @property
     def device_info(self) -> DeviceInfo:

@@ -9,6 +9,13 @@ DOMAIN = "my_switch"
 CONF_SERIAL = "serial"
 CONF_DEVICE_INFO = "device_info"
 CONF_DEVICE_SELECT = "device"
+# Broker host/port the device dials directly (asked at pairing time, the
+# config flow's "broker" step). The integration stores this pair in every
+# config/rx document it publishes so the device always (re)connects to the
+# local broker - the firmware 26.6 that is out in the field cannot cope
+# with a missing/zero port, so the pair is never left out.
+CONF_DEVICE_BROKER = "device_broker"
+CONF_DEVICE_PORT = "device_port"
 # Persisted on the config entry once the config document has been published.
 CONF_CONFIG_BOOTSTRAP_DONE = "config_bootstrap_done"
 
@@ -19,6 +26,23 @@ DEFAULT_AVAILABILITY_TIMEOUT = 90  # 3x the 30 s firmware keepalive
 MIN_AVAILABILITY_TIMEOUT = 30
 MAX_AVAILABILITY_TIMEOUT = 3600
 DEFAULT_CONFIG_BOOTSTRAP = True
+
+# How long first setup waits for the broker's retained config/rx to be
+# replayed (it arrives within milliseconds of the subscription when the
+# broker already holds the device's config). After the timeout the
+# integration seeds a fresh device instead of publishing defaults over it.
+BOOTSTRAP_SETTLE_SECONDS = 5.0
+
+# Option-level override of the paired broker host, for entries created
+# before the pairing step asked for it. OPT_DEVICE_BROKER_HOST is a host
+# only - the port stays the one paired (or the 1883-preferred fallback).
+OPT_DEVICE_BROKER_HOST = "device_broker_host"
+# Empty = derive from the MQTT config entry. Set it when the device must
+# reach the broker under a different name than HA uses (e.g. the HAOS
+# Mosquitto add-on host is not resolvable from LAN devices - use the
+# machine's LAN IP instead).
+DEFAULT_DEVICE_BROKER_HOST = ""
+DEFAULT_BROKER_PORT = 1883
 
 # Coordinator refresh (liveness re-evaluation) cadence.
 REFRESH_INTERVAL_SECONDS = 30
@@ -117,8 +141,12 @@ DEVICE_TYPE_OPTIONS: dict[str, int] = {
 TIMEZONE_MIN = -11
 TIMEZONE_MAX = 12
 
-# Timer duration (manual/rx "duration") bounds in seconds.
-TIMER_MIN_SECONDS = 1
-TIMER_MAX_SECONDS = 86400
+# Safety cut-off (config/rx "safetyTimeout") bounds in minutes. The firmware
+# keeps the value as uint32 in NVS but the runtime field is a C int holding
+# milliseconds, so values above ~35 790 min would overflow; 720 (12 h) leaves
+# a wide margin while still behaving like a fuse.
+SAFETY_MIN_MINUTES = 5
+SAFETY_MAX_MINUTES = 720
+DEFAULT_SAFETY_TIMEOUT_MINUTES = 60
 
 SERIAL_PATTERN = r"^[0-9A-Fa-f]{12}$"

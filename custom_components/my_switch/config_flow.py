@@ -9,7 +9,10 @@ topic (published by every live device every 30 seconds) is scanned too,
 which is why the scan window is longer than the firmware keepalive
 interval. The serial is carried in the topic itself, so all three sources
 work. A manual serial entry remains as a fallback for devices that are
-not (yet) publishing.
+not (yet) publishing. The final step asks for the broker host and port the
+device itself must reach (the device is not bridged through Home
+Assistant) and stores that pair in the entry; the coordinator (re)
+publishes it, retained, on the device's config/rx on every change.
 """
 
 from __future__ import annotations
@@ -18,11 +21,13 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
+from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import mqtt
+from homeassistant.components.mqtt.const import CONF_BROKER
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
@@ -34,10 +39,14 @@ from homeassistant.helpers.selector import (
 
 from .const import (
     CONF_CONFIG_BOOTSTRAP_DONE,
+    CONF_DEVICE_BROKER,
+    CONF_DEVICE_PORT,
     CONF_DEVICE_SELECT,
     CONF_SERIAL,
     DEFAULT_AVAILABILITY_TIMEOUT,
+    DEFAULT_BROKER_PORT,
     DEFAULT_CONFIG_BOOTSTRAP,
+    DEFAULT_DEVICE_BROKER_HOST,
     DOMAIN,
     FIRMWARE_KEEPALIVE_SECONDS,
     MAX_AVAILABILITY_TIMEOUT,
@@ -45,6 +54,7 @@ from .const import (
     MQTT_QOS,
     OPT_AVAILABILITY_TIMEOUT,
     OPT_CONFIG_BOOTSTRAP,
+    OPT_DEVICE_BROKER_HOST,
     SERIAL_PATTERN,
     TOPIC_CONFIG_DISCOVERY,
     TOPIC_DISCOVERY,
@@ -73,6 +83,30 @@ def _serial_from_topic(topic: str) -> str | None:
         if re.fullmatch(SERIAL_PATTERN, serial):
             return serial
     return None
+
+
+def _broker_schema(hass: HomeAssistant) -> vol.Schema:
+    """The broker the device itself must reach (pairing step).
+
+    Pre-filled where sensible: the MQTT integration's broker host and the
+    standard plaintext LAN port 1883 (what local mosquitto/EMQX
+    deployments serve; enter 8883 only for a TLS-only setup).
+    """
+    host = ""
+    for entry in hass.config_entries.async_entries(mqtt.DOMAIN):
+        host = str(entry.data.get(CONF_BROKER) or "").strip()
+        if host:
+            break
+    return vol.Schema(
+        {
+            vol.Required(CONF_DEVICE_BROKER, default=host): vol.All(
+                cv.string, vol.Length(min=1)
+            ),
+            vol.Required(CONF_DEVICE_PORT, default=DEFAULT_BROKER_PORT): vol.All(
+                int, vol.Range(min=1, max=65535)
+            ),
+        }
+    )
 
 
 def _select_schema(serials: list[str]) -> vol.Schema:
@@ -143,11 +177,7 @@ class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
                     step_id="user_manual", data_schema=_MANUAL_SCHEMA
                 )
             serial = user_input[CONF_DEVICE_SELECT]
-            await self.async_set_unique_id(serial)
-            self._abort_if_unique_id_configured()
-            return self.async_create_entry(
-                title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
-            )
+            return await self._async_broker_step(serial)
 
         serials = self.context.get("scan_serials", [])
         if not serials:
@@ -168,13 +198,43 @@ class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
             if not re.fullmatch(SERIAL_PATTERN, serial):
                 errors["base"] = "invalid_serial"
             else:
-                await self.async_set_unique_id(serial)
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
-                )
+                return await self._async_broker_step(serial)
         return self.async_show_form(
             step_id="user_manual", data_schema=_MANUAL_SCHEMA, errors=errors
+        )
+
+    async def _async_broker_step(self, serial: str) -> FlowResult:
+        """Validate uniqueness, then hand over to the broker step."""
+        await self.async_set_unique_id(serial)
+        self._abort_if_unique_id_configured()
+        self.context["serial"] = serial
+        return await self.async_step_broker()
+
+    async def async_step_broker(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask for the broker host/port the device itself must reach.
+
+        The device is not bridged through Home Assistant: it dials this
+        broker directly, so it must be an address the device can resolve
+        on the network (e.g. the machine's LAN IP). The pair is stored in
+        the entry and (re)published, retained, on config/rx by the
+        coordinator on every change.
+        """
+        if user_input is not None:
+            serial = self.context["serial"]
+            return self.async_create_entry(
+                title=f"MySwitch {serial}",
+                data={
+                    CONF_SERIAL: serial,
+                    CONF_DEVICE_BROKER: str(user_input[CONF_DEVICE_BROKER]).strip(),
+                    CONF_DEVICE_PORT: int(user_input[CONF_DEVICE_PORT]),
+                },
+            )
+        return self.async_show_form(
+            step_id="broker",
+            data_schema=_broker_schema(self.hass),
+            description_placeholders={"serial": self.context["serial"]},
         )
 
     async def _async_scan_broker(self) -> None:
@@ -260,10 +320,7 @@ class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Let the user confirm the auto-discovered device."""
         if user_input is not None:
-            serial = self.context["serial"]
-            return self.async_create_entry(
-                title=f"MySwitch {serial}", data={CONF_SERIAL: serial}
-            )
+            return await self._async_broker_step(self.context["serial"])
         return self.async_show_form(
             step_id="discovery_confirm",
             description_placeholders={"serial": self.context["serial"]},
@@ -295,6 +352,9 @@ class MySwitchOptionsFlow(OptionsFlow):
                 data={
                     OPT_AVAILABILITY_TIMEOUT: user_input[OPT_AVAILABILITY_TIMEOUT],
                     OPT_CONFIG_BOOTSTRAP: user_input[OPT_CONFIG_BOOTSTRAP],
+                    OPT_DEVICE_BROKER_HOST: str(
+                        user_input.get(OPT_DEVICE_BROKER_HOST) or ""
+                    ).strip(),
                 }
             )
         return self.async_show_form(
@@ -325,6 +385,15 @@ class MySwitchOptionsFlow(OptionsFlow):
                             )
                         ),
                     ): cv.boolean,
+                    vol.Optional(
+                        OPT_DEVICE_BROKER_HOST,
+                        default=str(
+                            entry.options.get(
+                                OPT_DEVICE_BROKER_HOST,
+                                DEFAULT_DEVICE_BROKER_HOST,
+                            )
+                        ),
+                    ): cv.string,
                 }
             ),
         )

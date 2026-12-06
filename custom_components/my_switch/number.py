@@ -1,18 +1,15 @@
-"""Number platform: manual timer duration (Timer devices only).
+"""Number platform: the safety cut-off.
 
-The firmware applies ``timer``/``duration`` from any ``manual/rx`` message.
-Sending ``manual:false`` updates them **without toggling the relay** - that is
-what this entity uses, so changing the duration never flips the output.
-
-The entity is added/removed dynamically when the configured ``deviceType``
-is (or becomes) Timer (1). Because the platform hosts no permanent entity, a
-short-lived anchor entity (removed right after registration) is used to
-obtain the platform reference.
+The device-side manual countdown (``Timer duration``) is intentionally
+disabled: on/off scheduling is done in Home Assistant and the
+integration always sends ``timer:0, duration:0`` with its ``manual/rx``
+toggles, so the firmware never starts a countdown and the relay stays
+on until HA turns it off.
 """
 
 from __future__ import annotations
 
-import logging
+from typing import Any
 
 from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
@@ -23,93 +20,68 @@ from homeassistant.helpers.entity_platform import (
 )
 
 from .const import (
-    DEVICE_TYPE_TIMER,
-    TIMER_MAX_SECONDS,
-    TIMER_MIN_SECONDS,
+    DEFAULT_SAFETY_TIMEOUT_MINUTES,
+    SAFETY_MAX_MINUTES,
+    SAFETY_MIN_MINUTES,
 )
 from .coordinator import MySwitchCoordinator
 from .entity import MySwitchEntity
 
-_LOGGER = logging.getLogger(__name__)
 
-_TIMER_ID = 0
-_NO_TIMER_ID = -1
+class MySwitchSafetyTimeout(MySwitchEntity, NumberEntity):
+    """Firmware safety cut-off: max continuous heating before auto-off.
 
-
-class _NumberAnchor(NumberEntity):
-    """Obtain the platform reference, then remove itself.
-
-    Registry-enabled (hidden via ``name=None``) because 2026.x aborts the
-    add of registry-disabled entities before ``async_added_to_hass`` runs.
+    Minutes, stored on the device as ``safetyTimeout`` and enforced by the
+    firmware safety task (water-heater device type only - the task that
+    trips on this timeout is only started for deviceType 2). The counter
+    resets whenever the relay opens, so this is a continuous-on fuse, not
+    a per-day budget. Raising it is expected for large water heaters whose
+    cold fill takes longer than the 60 minute default (e.g. 150-240 min
+    for a 160 L unit).
     """
 
-    _attr_name = None
-    _attr_has_entity_name = True
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_min_value = SAFETY_MIN_MINUTES
+    _attr_native_max_value = SAFETY_MAX_MINUTES
+    _attr_native_step_value = 5
+    _attr_icon = "mdi:clock-alert-outline"
 
     def __init__(self, coordinator: MySwitchCoordinator) -> None:
-        self.coordinator = coordinator
-        self._attr_unique_id = f"{coordinator.data.serial}-timer-anchor"
-
-    @property
-    def native_value(self) -> float | None:  # pragma: no cover - never visible
-        return None
-
-    async def async_set_native_value(self, value: float) -> None:
-        """Unused anchor entity."""
-
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        assert self.platform is not None
-        self.coordinator.async_register_dynamic_platform(
-            self.platform,
-            "number-timer",
-            lambda: {
-                _TIMER_ID
-                if self.coordinator.data.config.device_type == DEVICE_TYPE_TIMER
-                else _NO_TIMER_ID
-            },
-            _timer_factory,
-        )
-        self.hass.async_create_task(
-            self.async_remove(), name=f"my_switch remove {self.entity_id}"
-        )
-
-
-class MySwitchTimerDuration(MySwitchEntity, NumberEntity):
-    """Countdown duration (seconds) started by a manual ON."""
-
-    _attr_entity_category = EntityCategory.CONFIG
-    _attr_native_min_value = TIMER_MIN_SECONDS
-    _attr_native_max_value = TIMER_MAX_SECONDS
-    _attr_native_step_value = 1
-    _attr_icon = "mdi:timer-outline"
-
-    def __init__(self, coordinator: MySwitchCoordinator, slot: int) -> None:
-        super().__init__(coordinator, "timer-duration", "Timer duration")
-        self.dynamic_platform = "number-timer"
-        self.dynamic_id = _TIMER_ID
+        super().__init__(coordinator, "safety-timeout", "Safety cut-off")
 
     @property
     def native_unit_of_measurement(self) -> str:
         from homeassistant.const import UnitOfTime
 
-        return UnitOfTime.SECONDS
+        return UnitOfTime.MINUTES
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Concise note on what this guards against (shown in More info)."""
+        return {
+            "description": (
+                "Safety net in case the heater's own thermostat fails: "
+                "without it, a broken thermostat would keep the element "
+                "heating the water indefinitely. This trips the output OFF "
+                "after the given continuous heating minutes (the timer "
+                "resets only when the output turns off). Set it just above "
+                "your longest heat-up - a 160 L unit takes roughly 150-240 "
+                "min - but no higher: a heater stuck ON would otherwise "
+                "heat right up to this limit."
+            )
+        }
 
     @property
     def native_value(self) -> float | None:
-        return float(self.coordinator.data.manual.duration)
+        return float(
+            int(self.coordinator.data.config.values.get("safetyTimeout"))
+            or DEFAULT_SAFETY_TIMEOUT_MINUTES
+        )
 
     async def async_set_native_value(self, value: float) -> None:
-        """Persist via manual/rx with manual:false (no relay toggle)."""
-        duration = round(value)  # one-arg round() returns an int
-        await self.coordinator.async_command_timer(duration, timer=1)
-
-
-def _timer_factory(
-    coordinator: MySwitchCoordinator, slot: int
-) -> MySwitchTimerDuration:
-    return MySwitchTimerDuration(coordinator, _TIMER_ID)
+        """Apply the new cut-off and re-publish the full config."""
+        self.coordinator.data.config.values["safetyTimeout"] = round(value)
+        await self.coordinator.publish_config()
 
 
 async def async_setup_entry(
@@ -117,6 +89,6 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Anchor entity; the timer number appears for device type 3."""
+    """Add the safety cut-off number."""
     coordinator: MySwitchCoordinator = hass.data["my_switch"][entry.entry_id]
-    async_add_entities([_NumberAnchor(coordinator)])
+    async_add_entities([MySwitchSafetyTimeout(coordinator)])

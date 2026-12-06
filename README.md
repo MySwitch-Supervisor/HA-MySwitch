@@ -22,11 +22,13 @@ timer and device configuration over the same MQTT topics.
   the firmware are exposed as binary sensors, so you can see *why* the
   element switched off.
 - **Configurable from HA** — device type (Water Heater / Timer), timezone,
-  timer duration and device name are first-class entities or services;
+  safety cut-off and device name are first-class entities or services;
   changes are written to the device's retained `config/rx` document.
 - **Scheduling is up to Home Assistant** — use native schedules and
   automations on the power switch; the firmware's own schedule slots are
-  deliberately not exposed.
+  deliberately not exposed, and the device-side manual countdown stays off
+  (toggles always carry `duration: 0`), so the relay only turns off when
+  HA says so.
 - **Diagnostics** — one click on the device page downloads the full entry
   state, the last device payload and the LWT status.
 
@@ -37,7 +39,7 @@ device name, *MySwitch \<name\>*, automatically).
 
 | Domain | Entity | What it does |
 | --- | --- | --- |
-| `switch` | Power | The relay. On/off sends a toggle command to the firmware (the firmware has no absolute ON/OFF command; it inverts the real relay state). |
+| `switch` | Power | The relay. On/off sends a toggle command to the firmware (the firmware has no absolute ON/OFF command; it inverts the real relay state). After a Home Assistant restart the last known state is restored, because the firmware only publishes relay state on changes (see below). |
 | `sensor` | Power consumption | Live power draw in W (`measurement`). |
 | `sensor` | Session energy | Energy used since the last relay ON in kWh (the firmware resets it on every ON). |
 | `sensor` | Line voltage | Measured mains voltage in V. |
@@ -46,9 +48,8 @@ device name, *MySwitch \<name\>*, automatically).
 | `binary_sensor` | Eco mode | Firmware eco task active — for water heaters this means the element current stayed below 5 A for 10 s and the output was cut. |
 | `binary_sensor` | Safety cut-off | Firmware safety timeout tripped. |
 | `binary_sensor` | Over current | Output current above the configured maximum. |
-| `binary_sensor` | Timer finished | The manual timer ran its course. |
 | `binary_sensor` | Power outage reported | Device reported a mains outage, diagnostic entity. |
-| `number` | Timer duration | Countdown seconds started by a manual ON. Only present while the device type is **Timer** (appears and disappears automatically). |
+| `number` | Safety cut-off | Firmware safety timeout in minutes — the longest the element may heat continuously before the firmware trips the *Safety cut-off* protection. The counter resets whenever the output opens, so this is a continuous-on fuse, not a per-day budget. The 60 min factory default is too short for large water heaters (a 160 L unit takes roughly 2–2.5 h from cold — set ~150–240 min). Only enforced in **Water Heater** mode. |
 | `select` | Device type | `Water Heater` or `Timer`. Re-publishes the full firmware config. |
 | `select` | Timezone | Signed whole-hour UTC offset stored in the firmware (EU summer time is applied by the firmware on top). |
 
@@ -73,7 +74,8 @@ script:
 | Option | Default | Description |
 | --- | --- | --- |
 | Availability timeout (seconds) | 90 | A device is considered offline when no keepalive or status message arrived within this window (firmware keepalive is 30 s). |
-| Publish full configuration on first setup | on | On first setup only, publishes the complete firmware `config/rx` document so HA and the device start from a known state. |
+| Publish full configuration when starting | on | Whenever Home Assistant starts: if the broker already holds the device's retained `config/rx`, it is adopted, then re-published carrying the broker pair you entered at pairing time. Only a device with **no** stored config receives a fresh document. Every document the integration publishes carries that pair (plaintext LAN port **1883** by default), so a device (re)boot always points it back at this broker even if its retained document still names the cloud broker. |
+| Device broker host | (empty) | Overrides only the broker *host* (the port stays the one entered at pairing; use an explicit host at pairing time itself when the device needs a different name, e.g. the machine's LAN IP because the HAOS *Mosquitto broker* add-on host is not LAN-resolvable). Mainly relevant for entries created before pairing asked for it. |
 
 Change them via *Settings → Devices & Services → MySwitch → Configure*.
 
@@ -82,12 +84,13 @@ Change them via *Settings → Devices & Services → MySwitch → Configure*.
 - Home Assistant **2026.11.0** or later.
 - The [MQTT integration](https://www.home-assistant.io/integrations/mqtt/)
   set up and connected to a broker the device can reach.
-- The device pointed at that broker. Factory-fresh mySwitch V2 units
-  default to the mySwitch cloud broker — to use your own (e.g. Home
-  Assistant's) follow the official
-  [mySwitch V2 Wi-Fi & MQTT broker setup guide](https://myswitch.doitech.gr/mqtt_broker/):
-  connect to the device's own `mySwitch` Wi-Fi AP, then enter the broker
-  details at `http://192.168.4.1/configuration` (MQTT v5, QoS 1, TLS 8883).
+- When you add a device, the integration asks for the **broker host and
+  port the device itself must reach** (pre-filled: your MQTT integration's
+  broker host, port **1883**) and stores that pair in the device's
+  retained configuration, re-publishing it on every change — so the device
+  is permanently pointed at your local broker without using its web
+  portal. Factory-fresh mySwitch V2 units default to the mySwitch cloud
+  broker; pairing with this integration moves them off it.
 - Device firmware publishing on `my_switch_kh/<serial>/...` topics (QoS 1).
 
 ## How it works

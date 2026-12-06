@@ -1,4 +1,4 @@
-"""Binary sensors: eco, safety, over-current, timer, power outage."""
+"""Binary sensors: eco, safety, over-current, power outage."""
 
 from __future__ import annotations
 
@@ -53,10 +53,6 @@ def _over_current(data) -> bool:
     return data.status.over_current
 
 
-def _timer(data) -> bool:
-    return data.status.timer
-
-
 def _power_outage(data) -> bool:
     return data.status.power_outage
 
@@ -90,13 +86,6 @@ async def async_setup_entry(
                 "Over current",
                 _over_current,
                 icon="mdi:current-ac",
-            ),
-            MySwitchBinary(
-                coordinator,
-                "timer",
-                "Timer finished",
-                _timer,
-                icon="mdi:timer-cog",
             ),
             MySwitchBinary(
                 coordinator,

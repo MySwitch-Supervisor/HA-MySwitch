@@ -22,6 +22,14 @@
           "serial": "The serial is the 12-character hexadecimal WiFi MAC address (it is not printed on the packaging). Colons and dashes are optional and will be stripped automatically (for example AA:BB:CC:DD:EE:FF and AABBCCDDEEFF are the same)."
         }
       },
+      "broker": {
+        "title": "Add MySwitch {serial}?",
+        "description": "The device stores this broker address and connects to it directly - Home Assistant only relays commands, it does not bridge the device. Use an address the device can resolve on your network (for example the machine's LAN IP) and the LAN port your broker serves. It is applied to the device on every configuration change made in Home Assistant.",
+        "data": {
+          "device_broker": "Broker host",
+          "device_port": "Broker port"
+        }
+      },
       "discovery_confirm": {
         "title": "Add MySwitch {serial}?",
         "description": "A MySwitch device (serial {serial}) announced itself on the local MQTT broker. Add it to Home Assistant?",
@@ -47,7 +55,8 @@
         "title": "MySwitch options",
         "data": {
           "availability_timeout": "Availability timeout (seconds)",
-          "config_bootstrap": "Publish full configuration to the device on first setup"
+          "config_bootstrap": "Publish the device configuration when Home Assistant starts",
+          "device_broker_host": "Device broker host (empty = broker paired at setup)"
         }
       }
     }

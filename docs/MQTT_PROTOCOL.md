@@ -131,9 +131,14 @@ The only steady-state traffic; the availability contract.
 
 ## 4. Payload schemas (broker → device)
 
-### 4.1 `config/rx` — full configuration. **CRITICAL: any missing key resets
-that field to firmware default** (ArduinoJson null → `0`/`false`/`""`). A writer
-must always send the complete object.
+### 4.1 `config/rx` — full configuration. **CRITICAL: before firmware 26.7,
+any missing key resets that field to firmware default** (ArduinoJson null →
+`0`/`false`/`""`). A writer must always send the complete object.
+
+**Since 26.7** the broker pair is protected: a missing or empty
+`mqttServer` and a missing or zero `mqttPort` leave the stored values
+untouched (a zeroed port is recovered to the factory default on next boot),
+so a partial document can no longer orphan the device from its broker.
 
 ```json
 {
@@ -162,13 +167,20 @@ must always send the complete object.
 | `deviceType` | int | `1` = Other, `2` = WaterHeater, `3` = Timer. Type 2 starts the eco+safety tasks; any other value stops them. |
 | `deviceCreated` | bool | "Provisioned by cloud" flag. |
 | `timerTimeout` | int minutes | Default countdown for manual ON without explicit duration (default 15). |
-| `mqttServer` | string | Broker host. Takes effect on next MQTT client (re)init / reboot — HA republishes and may need a device reboot. |
-| `mqttPort` | int | Same note. |
+| `mqttServer` | string | Broker host. Takes effect on next MQTT client (re)init / reboot — HA republishes and may need a device reboot. **Since 26.7:** missing/empty = keep stored value. |
+| `mqttPort` | int | Same note. **Since 26.7:** missing/zero = keep stored value. |
 | `debugTask` / `debugRAM` | bool | Debug toggles. |
 
 Username/password are **not** part of `config/rx`. The production egress keeps
 this topic **retained** so the device converges on last config at every
 connect; the HA integration does the same (single source of truth per device).
+
+The integration's own `config/rx` payload always names the broker Home
+Assistant is connected to, plaintext LAN port **1883 preferred** (it follows
+the MQTT entry's own port only when that is 8883 or another explicit
+non-standard value). An entry option (`device_broker_host`) overrides the
+host for deployments where the device reaches the broker under a different
+name than HA does (see README, Options).
 
 ### 4.2 `manual/rx` — TOGGLE command
 
@@ -184,7 +196,9 @@ connect; the HA integration does the same (single source of truth per device).
   same message (missing → 0) and persisted to NVS. When relay was OFF, a
   `timer:1, duration>0` message starts a countdown that auto-OFFs after
   `duration` seconds (enforced in `my_switch.cpp` via
-  `ntp_cfg.now - outputEnabledTimestamp > duration`).
+  `ntp_cfg.now - outputEnabledTimestamp > duration`). The integration
+  always sends `timer:0, duration:0`, so no countdown is ever armed from
+  HA — only the mobile app can start one.
 * Consequences for HA: it must know the current `outputStatus` before commanding
   (it does — mirrored from `status/tx`/`manual/tx`), and a duplicate/delayed
   `manual:true` (QoS1 redelivery) will invert the state again. HA mitigates by
@@ -197,8 +211,7 @@ connect; the HA integration does the same (single source of truth per device).
 
 | HA action | Topic | Payload |
 |---|---|---|
-| Switch ON/OFF (any type) | `manual/rx` | `{"manual": true, "timer": 1, "duration": <seconds>}` with `duration` = remaining seconds when the relay currently holds a countdown, else `timer:0, duration:0` for un-timed. |
-| Timer duration (Timer mode) | `manual/rx` (timer-only update, relay is **not** toggled) | `{"manual": false, "timer": 1, "duration": N}` |
+| Switch ON/OFF (any type) | `manual/rx` | `{"manual": true, "timer": 0, "duration": 0}` — the device-side countdown is deliberately never armed (scheduling is Home Assistant's job), so the relay stays on until HA toggles it off. |
 | Rename device / device type / timezone / toggles | `config/rx` | **full 15-key object** (retained) |
 | Point device at HA broker | `config/rx` | `mqttServer` + `mqttPort` (device must re-init MQTT / reboot) |
 

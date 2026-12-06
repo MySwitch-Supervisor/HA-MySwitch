@@ -132,9 +132,35 @@ class DeviceConfig:
     def name(self) -> str:
         return str(self.values.get("name", ""))
 
-    def to_payload(self) -> dict[str, Any]:
-        """Full 15-key publish payload in stable key order."""
-        return {key: self.values[key] for key in CONFIG_KEYS}
+    @property
+    def has_explicit_broker(self) -> bool:
+        """True when the mirror holds a real broker address.
+
+        Devices already configured (via their web portal or a retained
+        ``config/rx``) store a broker; a fresh mirror's empty ``mqttServer``
+        is the marker that we do not know it.
+        """
+        return bool(str(self.values.get("mqttServer") or "").strip())
+
+    def to_payload(self, include_broker: bool = True) -> dict[str, Any]:
+        """Publish payload in stable key order.
+
+        All keys must normally be present (a missing key resets that field
+        on the device), with one exception: the ``mqttServer``/``mqttPort``
+        *pair*. Firmware <26.7 only null-guarded ``mqttServer`` in
+        ``load_config()`` and zeroed ``mqttPort`` from a missing key, so the
+        two keys are either both present or both absent. (Since 26.7 the
+        firmware also ignores a zero port / missing pair, which makes the
+        omission safe on any device; pre-26.7 devices need the pair.) When
+        absent, a device already pointed at a broker (e.g. via its web
+        portal) keeps it.
+        """
+        payload: dict[str, Any] = {}
+        for key in CONFIG_KEYS:
+            if key in ("mqttServer", "mqttPort") and not include_broker:
+                continue
+            payload[key] = self.values[key]
+        return payload
 
 
 @dataclass
@@ -151,6 +177,11 @@ class MySwitchData:
     lwt_seen: bool = False
     lwt_payload: dict[str, Any] = field(default_factory=dict)
     config_bootstrap_done: bool = False
+    # True once a live status/tx message has been received this session.
+    # status/tx is event-driven and not retained, so after an HA restart
+    # the mirror is stale until the first one; the switch entity restores
+    # its last known state until then.
+    status_seen: bool = False
 
     # ------------------------------------------------------------------ #
     # Commands (exact wire payloads - see docs/MQTT_PROTOCOL.md §5)       #
@@ -169,31 +200,26 @@ class MySwitchData:
         return TOPIC_CONFIG_RX.format(serial=self.serial)
 
     def manual_rx_payload(self) -> str:
-        """Toggle command: manual:true + last known timer/duration.
+        """Toggle command: manual:true, with the countdown always disabled.
 
-        The firmware toggles the relay on manual:true and always (re)applies
-        timer+duration from the same message; re-sending the current values
-        matches the production app's behaviour (updateManual always carries
-        the stored timer settings).
+        The firmware (re)applies ``timer``/``duration`` from every
+        manual/rx message (missing also -> 0), so send 0/0 explicitly:
+        scheduling is Home Assistant's job and the relay must stay on
+        until HA toggles it off, never self-expire.
         """
         return json.dumps(
             {
                 "manual": True,
-                "timer": self.manual.timer,
-                "duration": self.manual.duration,
+                "timer": 0,
+                "duration": 0,
             },
             separators=(",", ":"),
         )
 
-    def timer_payload(self, duration: int, timer: int = 1) -> str:
-        """manual:false updates timer/duration without toggling the relay."""
-        return json.dumps(
-            {"manual": False, "timer": timer, "duration": duration},
-            separators=(",", ":"),
-        )
-
-    def config_payload(self) -> str:
-        return json.dumps(self.config.to_payload(), separators=(",", ":"))
+    def config_payload(self, include_broker: bool | None = None) -> str:
+        if include_broker is None:
+            include_broker = self.config.has_explicit_broker
+        return json.dumps(self.config.to_payload(include_broker), separators=(",", ":"))
 
 
 def build_default_data(serial: str) -> MySwitchData:
