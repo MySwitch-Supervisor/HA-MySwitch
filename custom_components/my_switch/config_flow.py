@@ -23,13 +23,11 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-import voluptuous as vol
+import probatio
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.const import CONF_BROKER
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -37,6 +35,7 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
+from .broker import async_mqtt_entry_hass, async_suggested_device_broker_host
 from .const import (
     CONF_CONFIG_BOOTSTRAP_DONE,
     CONF_DEVICE_BROKER,
@@ -85,34 +84,35 @@ def _serial_from_topic(topic: str) -> str | None:
     return None
 
 
-def _broker_schema(hass: HomeAssistant) -> vol.Schema:
+async def _broker_schema(hass: HomeAssistant) -> probatio.Schema:
     """The broker the device itself must reach (pairing step).
 
-    Pre-filled where sensible: the MQTT integration's broker host and the
+    Pre-filled where sensible: the MQTT integration's broker host when it
+    is resolvable on the LAN, otherwise the machine's own LAN IP - a
+    single-label add-on name such as ``core-mosquitto`` (the HAOS
+    Mosquitto add-on) only resolves inside Docker's internal network and
+    the device would not be able to dial it. Port defaults to the
     standard plaintext LAN port 1883 (what local mosquitto/EMQX
     deployments serve; enter 8883 only for a TLS-only setup).
     """
-    host = ""
-    for entry in hass.config_entries.async_entries(mqtt.DOMAIN):
-        host = str(entry.data.get(CONF_BROKER) or "").strip()
-        if host:
-            break
-    return vol.Schema(
+    mqtt_entry = async_mqtt_entry_hass(hass)
+    host = await async_suggested_device_broker_host(hass, mqtt_entry)
+    return probatio.Schema(
         {
-            vol.Required(CONF_DEVICE_BROKER, default=host): vol.All(
-                cv.string, vol.Length(min=1)
+            probatio.Required(CONF_DEVICE_BROKER, default=host): probatio.All(
+                str, probatio.Length(min=1)
             ),
-            vol.Required(CONF_DEVICE_PORT, default=DEFAULT_BROKER_PORT): vol.All(
-                int, vol.Range(min=1, max=65535)
+            probatio.Required(CONF_DEVICE_PORT, default=DEFAULT_BROKER_PORT): probatio.All(
+                int, probatio.Range(min=1, max=65535)
             ),
         }
     )
 
 
-def _select_schema(serials: list[str]) -> vol.Schema:
-    return vol.Schema(
+def _select_schema(serials: list[str]) -> probatio.Schema:
+    return probatio.Schema(
         {
-            vol.Required(CONF_DEVICE_SELECT): SelectSelector(
+            probatio.Required(CONF_DEVICE_SELECT): SelectSelector(
                 SelectSelectorConfig(
                     options=[
                         SelectOptionDict(value=serial, label=f"MySwitch {serial}")
@@ -131,7 +131,7 @@ def _select_schema(serials: list[str]) -> vol.Schema:
     )
 
 
-_MANUAL_SCHEMA = vol.Schema({vol.Required(CONF_SERIAL): cv.string})
+_MANUAL_SCHEMA = probatio.Schema({probatio.Required(CONF_SERIAL): str})
 
 
 class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -233,7 +233,7 @@ class MySwitchConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         return self.async_show_form(
             step_id="broker",
-            data_schema=_broker_schema(self.hass),
+            data_schema=await _broker_schema(self.hass),
             description_placeholders={"serial": self.context["serial"]},
         )
 
@@ -359,9 +359,9 @@ class MySwitchOptionsFlow(OptionsFlow):
             )
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         OPT_AVAILABILITY_TIMEOUT,
                         default=int(
                             entry.options.get(
@@ -369,14 +369,14 @@ class MySwitchOptionsFlow(OptionsFlow):
                                 DEFAULT_AVAILABILITY_TIMEOUT,
                             )
                         ),
-                    ): vol.All(
+                    ): probatio.All(
                         int,
-                        vol.Range(
+                        probatio.Range(
                             min=MIN_AVAILABILITY_TIMEOUT,
                             max=MAX_AVAILABILITY_TIMEOUT,
                         ),
                     ),
-                    vol.Required(
+                    probatio.Required(
                         OPT_CONFIG_BOOTSTRAP,
                         default=bool(
                             entry.options.get(
@@ -384,8 +384,8 @@ class MySwitchOptionsFlow(OptionsFlow):
                                 DEFAULT_CONFIG_BOOTSTRAP,
                             )
                         ),
-                    ): cv.boolean,
-                    vol.Optional(
+                    ): bool,
+                    probatio.Optional(
                         OPT_DEVICE_BROKER_HOST,
                         default=str(
                             entry.options.get(
@@ -393,7 +393,7 @@ class MySwitchOptionsFlow(OptionsFlow):
                                 DEFAULT_DEVICE_BROKER_HOST,
                             )
                         ),
-                    ): cv.string,
+                    ): str,
                 }
             ),
         )

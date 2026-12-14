@@ -33,7 +33,9 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import issue_registry as ir
 
+from .broker import device_broker_issue_id, has_explicit_broker
 from .const import (
     CONF_CONFIG_BOOTSTRAP_DONE,
     CONF_SERIAL,
@@ -145,6 +147,50 @@ async def _register_services(hass: HomeAssistant) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Repairs: legacy entries without a paired broker                              #
+# --------------------------------------------------------------------------- #
+
+
+@callback
+def _async_sync_device_broker_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Create/remove the repairs issue for a missing paired broker.
+
+    Entries created before 1.2.0 carry no broker pair of their own, so the
+    device's config document names the broker HA itself is connected to.
+    On HAOS that is the Mosquitto add-on's internal name (``core-mosquitto``),
+    which the device cannot resolve on the LAN - a device reboot can leave
+    it on a broker it can no longer reach. The issue asks the user to pin
+    the host the device should actually dial; it disappears as soon as an
+    explicit broker exists in the entry (the fix flow or the options flow
+    both set the ``device_broker_host`` option).
+    """
+    issue_id = device_broker_issue_id(entry.unique_id)
+    if has_explicit_broker(entry):
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    # No early out for an existing issue: non-persistent issues are reloaded
+    # from storage with active=False after a restart, and would stay hidden
+    # from the repairs list until re-created. async_create_issue maps to
+    # get_or_create, which re-activates a leftover entry in place.
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        config_entry_id=entry.entry_id,
+        data={"entry_id": entry.entry_id},
+        is_fixable=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="device_broker",
+        translation_placeholders={"serial": entry.data.get(CONF_SERIAL, "?")},
+    )
+
+
+async def _async_on_entry_update(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Keep the repairs issue in sync with option changes."""
+    _async_sync_device_broker_issue(hass, entry)
+
+
+# --------------------------------------------------------------------------- #
 # Config entry lifecycle                                                       #
 # --------------------------------------------------------------------------- #
 
@@ -159,6 +205,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = MySwitchCoordinator(hass, entry, data)
     await coordinator.async_config_entry_first_refresh()
     hass.data[DOMAIN][entry.entry_id] = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_on_entry_update))
+    _async_sync_device_broker_issue(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

@@ -74,10 +74,20 @@ script:
 | Option | Default | Description |
 | --- | --- | --- |
 | Availability timeout (seconds) | 90 | A device is considered offline when no keepalive or status message arrived within this window (firmware keepalive is 30 s). |
-| Publish full configuration when starting | on | Whenever Home Assistant starts: if the broker already holds the device's retained `config/rx`, it is adopted, then re-published carrying the broker pair you entered at pairing time. Only a device with **no** stored config receives a fresh document. Every document the integration publishes carries that pair (plaintext LAN port **1883** by default), so a device (re)boot always points it back at this broker even if its retained document still names the cloud broker. |
-| Device broker host | (empty) | Overrides only the broker *host* (the port stays the one entered at pairing; use an explicit host at pairing time itself when the device needs a different name, e.g. the machine's LAN IP because the HAOS *Mosquitto broker* add-on host is not LAN-resolvable). Mainly relevant for entries created before pairing asked for it. |
+| Publish full configuration when starting | on | Whenever Home Assistant starts: if the broker already holds the device's retained `config/rx`, it is adopted, then re-published carrying the device's broker pair. Only a device with **no** stored config receives a fresh document. Every document the integration publishes carries the pair (**1883** port by default) when a broker the device can reach can be determined, so a device (re)boot always points it back at this broker even if its retained document still names the cloud broker. |
+| Device broker host | (empty) | Pins the broker *host* the device must dial (the port stays the one entered at pairing). When empty the address is **derived**: the MQTT integration's own broker host — except that single-label internal names (e.g. the HAOS *Mosquitto broker* add-on's `core-mosquitto`, which only resolves inside Docker) are replaced by the machine's LAN IP from Home Assistant's network settings. If no address a device can resolve can be determined, the `mqttServer`/`mqttPort` pair is **omitted** from the document entirely instead of pointing the device at a name it cannot reach. |
 
 Change them via *Settings → Devices & Services → MySwitch → Configure*.
+
+**Legacy entries (added before v1.2.0)** have no broker of their own and rely
+on the derived fallback above. For those, the integration creates a
+[Repairs](https://www.home-assistant.io/integrations/repairs/) notification
+(*Settings → Repairs*, "MySwitch \&lt;serial&gt;: broker not set for the
+device") whose fix flow asks for the host the device should dial —
+typically the machine's LAN IP — stores it as *Device broker host* and
+re-publishes the device configuration immediately, so the fix takes effect
+on the device's next MQTT (re)connect without a restart. The notice
+disappears as soon as an explicit broker host is set (fix flow or options).
 
 ## Requirements
 
@@ -86,7 +96,8 @@ Change them via *Settings → Devices & Services → MySwitch → Configure*.
   set up and connected to a broker the device can reach.
 - When you add a device, the integration asks for the **broker host and
   port the device itself must reach** (pre-filled: your MQTT integration's
-  broker host, port **1883**) and stores that pair in the device's
+  broker host when it is LAN-resolvable, otherwise the machine's LAN IP;
+  port **1883**) and stores that pair in the device's
   retained configuration, re-publishing it on every change — so the device
   is permanently pointed at your local broker without using its web
   portal. Factory-fresh mySwitch V2 units default to the mySwitch cloud
@@ -187,7 +198,9 @@ logger:
 
   ```
   custom_components/my_switch/
-    __init__.py       entry lifecycle, MQTT discovery, set_device_name service
+    __init__.py       entry lifecycle, MQTT discovery, repairs sync, service
+    broker.py         device-broker resolution (pairing, options, LAN-IP fallback)
+    repairs.py        fix flow for the missing-device-broker issue
     coordinator.py    MQTT subscriptions, device state, availability/LWT
     models.py         firmware payload models + 15-key config document
     config_flow.py    user (broker scan) / discovery flows + options flow

@@ -56,7 +56,26 @@
         "data": {
           "availability_timeout": "Availability timeout (seconds)",
           "config_bootstrap": "Publish the device configuration when Home Assistant starts",
-          "device_broker_host": "Device broker host (empty = broker paired at setup)"
+          "device_broker_host": "Device broker host (empty = derived from the MQTT broker)"
+        }
+      }
+    }
+  },
+  "issues": {
+    "device_broker": {
+      "title": "MySwitch {serial}: broker not set for the device",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Set the device's broker",
+            "description": "The pre-filled value is the broker the device currently has in its configuration. Replace it with an address the device can resolve on your network - typically the machine's LAN IP (for example as shown in Home Assistant's network settings). The port is kept as paired (1883 by default).",
+            "data": {
+              "device_broker_host": "Device broker host"
+            }
+          }
+        },
+        "abort": {
+          "entry_gone": "The device is no longer configured in Home Assistant; the issue will be removed."
         }
       }
     }

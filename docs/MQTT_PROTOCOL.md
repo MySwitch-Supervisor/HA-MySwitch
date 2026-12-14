@@ -175,12 +175,21 @@ Username/password are **not** part of `config/rx`. The production egress keeps
 this topic **retained** so the device converges on last config at every
 connect; the HA integration does the same (single source of truth per device).
 
-The integration's own `config/rx` payload always names the broker Home
-Assistant is connected to, plaintext LAN port **1883 preferred** (it follows
-the MQTT entry's own port only when that is 8883 or another explicit
-non-standard value). An entry option (`device_broker_host`) overrides the
-host for deployments where the device reaches the broker under a different
-name than HA does (see README, Options).
+The integration's own `config/rx` payload names the broker the device must
+dial, resolved in this order: (1) the broker host stored at pairing time
+(`entry.data`), (2) the `device_broker_host` option, (3) the MQTT
+integration's own broker host — unless that is a single-label internal name
+(e.g. the HAOS *Mosquitto broker* add-on's `core-mosquitto`, which only
+resolves inside Docker), in which case the machine's LAN IP is used instead.
+When a resolvable host cannot be determined, the `mqttServer`/`mqttPort`
+pair is **omitted** from the document entirely (firmware 26.7+ treats a
+missing pair as "keep the stored value"; on 26.6 a missing port zeroes it,
+which self-heals on the next valid document). The port is **1883**
+(preferred; the MQTT entry's own port is used when that is 8883 or another
+explicit non-standard value). Legacy pre-1.2.0 entries that rely on the
+derived fallback surface a Repairs notification whose fix flow stores an
+explicit `device_broker_host` and re-publishes immediately (see README,
+Options).
 
 ### 4.2 `manual/rx` — TOGGLE command
 

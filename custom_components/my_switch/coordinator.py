@@ -29,24 +29,19 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
-from homeassistant.components.mqtt.const import CONF_BROKER
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from .broker import async_device_broker_target
 from .const import (
     BOOTSTRAP_SETTLE_SECONDS,
     CONF_CONFIG_BOOTSTRAP_DONE,
-    CONF_DEVICE_BROKER,
-    CONF_DEVICE_PORT,
     DEFAULT_AVAILABILITY_TIMEOUT,
-    DEFAULT_BROKER_PORT,
     DEFAULT_CONFIG_BOOTSTRAP,
     MQTT_QOS,
     OPT_AVAILABILITY_TIMEOUT,
     OPT_CONFIG_BOOTSTRAP,
-    OPT_DEVICE_BROKER_HOST,
     REFRESH_INTERVAL_SECONDS,
     TOPIC_CONFIG_RX,
 )
@@ -61,61 +56,6 @@ def _availability_timeout(entry: ConfigEntry) -> int:
     )
 
 
-def _mqtt_entry_port(mqtt_entry: ConfigEntry) -> int:
-    """Fallback broker port: prefer the plaintext LAN port 1883.
-
-    0, 1883, and 8883 all map to 1883 - local brokers (mosquitto/EMQX)
-    serve plain 1883 and TLS 8883 on the same instance, and a device on
-    the LAN should use the plain pair. A different port is kept as-is.
-    """
-    try:
-        port = int(mqtt_entry.data.get(CONF_PORT) or DEFAULT_BROKER_PORT)
-    except (TypeError, ValueError):
-        return DEFAULT_BROKER_PORT
-    if port in (0, DEFAULT_BROKER_PORT, 8883):
-        return DEFAULT_BROKER_PORT
-    return port
-
-
-def _entry_port(value: Any, default: int) -> int:
-    """A stored broker port, or ``default`` when absent or invalid."""
-    try:
-        port = int(value)
-    except (TypeError, ValueError):
-        return default
-    return port if 0 < port <= 65535 else default
-
-
-def _device_broker_target(
-    hass: HomeAssistant, entry: ConfigEntry
-) -> tuple[str, int] | None:
-    """The (host, port) the device's config document should store.
-
-    The device dials this broker directly (Home Assistant is not in the
-    path), so it is asked at pairing time and stored in the entry data.
-    Entries predating that step fall back to the ``device_broker_host``
-    option override, then to the broker of the MQTT integration
-    (1883 preferred). ``None`` = the broker is unknown (pair omitted).
-    """
-    from homeassistant.components import mqtt as mqtt_component
-
-    fallback_host = ""
-    fallback_port = DEFAULT_BROKER_PORT
-    for candidate in hass.config_entries.async_entries(mqtt_component.DOMAIN):
-        host = str(candidate.data.get(CONF_BROKER) or "").strip()
-        if host:
-            fallback_host = host
-            fallback_port = _mqtt_entry_port(candidate)
-            break
-
-    host = str(entry.data.get(CONF_DEVICE_BROKER) or "").strip()
-    if not host:
-        host = str(entry.options.get(OPT_DEVICE_BROKER_HOST, "") or "").strip()
-    if not host:
-        host = fallback_host
-    if not host:
-        return None
-    return (host, _entry_port(entry.data.get(CONF_DEVICE_PORT), fallback_port))
 
 
 class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
@@ -190,7 +130,7 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
         adopted document (stale pair replaced) or a fresh seed for a
         device whose config the broker does not hold. The pair comes from
         the values entered at pairing time (plaintext LAN port 1883 by
-        default); see ``_device_broker_target``.
+        default); see ``async_device_broker_target``.
         """
         try:
             await asyncio.wait_for(
@@ -198,7 +138,7 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
             )
         except TimeoutError:
             pass
-        target = _device_broker_target(self.hass, self.config_entry)
+        target = await async_device_broker_target(self.hass, self.config_entry)
         broker = f"{target[0]}:{target[1]}" if target else "unknown, pair omitted"
         if self.data.config_bootstrap_done:
             self.logger.info(
@@ -241,7 +181,7 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
 
         The payload's ``mqttServer``/``mqttPort`` pair always names the
         broker the device was paired with at setup (plaintext LAN port
-        1883 by default - see ``_device_broker_target``), so a device
+        1883 by default - see ``async_device_broker_target``), so a device
         (re)boot points it back at this broker instead of whatever it was
         configured with before. ``include_broker=None`` includes the pair
         when that target is known, omits it when it is not (both or
@@ -249,7 +189,7 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
         """
         from homeassistant.components.mqtt import async_publish
 
-        target = _device_broker_target(self.hass, self.config_entry)
+        target = await async_device_broker_target(self.hass, self.config_entry)
         if include_broker is None:
             include_broker = target is not None
         if target is not None:
