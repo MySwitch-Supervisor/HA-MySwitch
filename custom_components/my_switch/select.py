@@ -69,6 +69,7 @@ class MySwitchDeviceType(MySwitchEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Map the label to the backend enum value and re-publish config."""
+        self._async_raise_if_pulse_locked()
         self.coordinator.data.config.values["deviceType"] = DEVICE_TYPE_OPTIONS[option]
         await self.coordinator.publish_config()
 
@@ -109,6 +110,7 @@ class MySwitchTimezone(MySwitchEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Apply the new offset and re-publish the full config."""
+        self._async_raise_if_pulse_locked()
         self.coordinator.data.config.values["timezone"] = int(option)
         await self.coordinator.publish_config()
 

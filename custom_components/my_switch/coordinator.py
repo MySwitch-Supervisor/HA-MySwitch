@@ -39,6 +39,8 @@ from .const import (
     CONF_CONFIG_BOOTSTRAP_DONE,
     DEFAULT_AVAILABILITY_TIMEOUT,
     DEFAULT_CONFIG_BOOTSTRAP,
+    DEVICE_TYPE_TIMER,
+    DEVICE_TYPE_WATER_HEATER,
     MQTT_QOS,
     OPT_AVAILABILITY_TIMEOUT,
     OPT_CONFIG_BOOTSTRAP,
@@ -54,8 +56,6 @@ def _availability_timeout(entry: ConfigEntry) -> int:
     return float(
         entry.options.get(OPT_AVAILABILITY_TIMEOUT, DEFAULT_AVAILABILITY_TIMEOUT)
     )
-
-
 
 
 class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
@@ -80,6 +80,11 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
         )
         self.data = data
         self._unsubscribers: list[Callable[[], None]] = []
+        # While a device-type pulse is in flight the writable entities are
+        # locked out (see MySwitchEntity._async_require_pulse_idle) so the
+        # user can neither toggle the output nor change any setting while
+        # the device briefly flips to Timer and back.
+        self.pulse_in_flight: bool = False
         # Set when any config/rx message (typically the broker's retained
         # replay) arrives - unblocks the bootstrap wait in setup.
         self._config_rx_seen: asyncio.Event = asyncio.Event()
@@ -215,6 +220,57 @@ class MySwitchCoordinator(DataUpdateCoordinator[MySwitchData]):
         # subscribed by HA here), but the device applies the config on
         # its next connect - refresh state so diagnostics reflect intent.
         self.async_set_updated_data(self.data)
+
+    async def _async_pulse_device_type(self, delay: float) -> None:
+        """Force the firmware to re-apply ``safetyTimeout``.
+
+        Firmware <26.7 only re-reads ``safetyTimeout`` when its device
+        *type* changes (the eco/safety FreeRTOS tasks are torn down and
+        recreated inside that branch); a plain ``safetyTimeout`` change is
+        stored but never applied to the running task until a reboot. To
+        apply it without asking the user to power-cycle, flip the device to
+        Timer and back after ``delay`` seconds - each transition rebuilds
+        the tasks and picks up the new value. Only meaningful while the
+        device is a water heater (the only mode with a cutoff); the mirror
+        is restored to the original type so the UI is unchanged.
+
+        The restore runs as a tracked background task (cancellable and
+        awaitable) stored on the coordinator, so a caller - or a test - can
+        wait for it or cancel it deterministically.
+        """
+        original = self.data.config.values.get("deviceType", DEVICE_TYPE_WATER_HEATER)
+        config = self.data.config
+
+        # A pulse already in flight: cancel it so the new one starts fresh.
+        pending = getattr(self, "_device_type_restore_task", None)
+        if pending is not None and not pending.done():
+            pending.cancel()
+
+        try:
+            config.values["deviceType"] = DEVICE_TYPE_TIMER
+            self.pulse_in_flight = True
+            await self.publish_config()
+        except Exception:  # pragma: no cover - publish failure is non-fatal
+            self.pulse_in_flight = False
+            self.logger.warning(
+                "Could not start the device-type pulse for %s",
+                self.data.serial,
+                exc_info=True,
+            )
+            return
+
+        async def _restore() -> None:
+            try:
+                await asyncio.sleep(delay)
+            finally:
+                # Always unlock, even if the task is cancelled mid-pulse.
+                self.pulse_in_flight = False
+            config.values["deviceType"] = original
+            await self.publish_config()
+
+        self._device_type_restore_task = self.hass.async_create_background_task(
+            _restore(), f"my_switch-{self.data.serial}-restore-type"
+        )
 
     @callback
     def _mark_bootstrap_done(self) -> None:

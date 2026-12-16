@@ -21,6 +21,8 @@ from homeassistant.helpers.entity_platform import (
 
 from .const import (
     DEFAULT_SAFETY_TIMEOUT_MINUTES,
+    DEVICE_TYPE_PULSE_SECONDS,
+    DEVICE_TYPE_WATER_HEATER,
     SAFETY_MAX_MINUTES,
     SAFETY_MIN_MINUTES,
 )
@@ -79,9 +81,19 @@ class MySwitchSafetyTimeout(MySwitchEntity, NumberEntity):
         )
 
     async def async_set_native_value(self, value: float) -> None:
-        """Apply the new cut-off and re-publish the full config."""
+        """Apply the new cut-off and re-publish the full config.
+
+        While the device is a water heater, briefly flip it to Timer so the
+        firmware re-reads ``safetyTimeout`` (it only applies a new value
+        when its device type changes - see the coordinator's pulse); the
+        device type is restored shortly afterwards. Other modes have no
+        cut-off task, so the plain re-publish is enough there.
+        """
+        self._async_raise_if_pulse_locked()
         self.coordinator.data.config.values["safetyTimeout"] = round(value)
         await self.coordinator.publish_config()
+        if self.coordinator.data.config.device_type == DEVICE_TYPE_WATER_HEATER:
+            await self.coordinator._async_pulse_device_type(DEVICE_TYPE_PULSE_SECONDS)
 
 
 async def async_setup_entry(

@@ -68,7 +68,7 @@ class MySwitchPower(MySwitchEntity, SwitchEntity, RestoreEntity):
             # it, so a restored-ON switch needs the mirror ON or the next
             # "off" press would be swallowed.
             data.status.output_status = restored_on
-            self.logger.info(
+            _LOGGER.info(
                 "Home Assistant restarted - restored power switch to %s "
                 "from its last state (next status/tx from the device is "
                 "authoritative)",
@@ -84,6 +84,7 @@ class MySwitchPower(MySwitchEntity, SwitchEntity, RestoreEntity):
         eco/safety/energy/over-current on ON; mirrored here for immediate UI.
         The authoritative relay state follows via ``status/tx``.
         """
+        self._async_raise_if_pulse_locked()
         data = self.coordinator.data
         if data.status.output_status:
             return
@@ -100,6 +101,7 @@ class MySwitchPower(MySwitchEntity, SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Send one ``manual/rx`` toggle pulse to drop the relay."""
+        self._async_raise_if_pulse_locked()
         data = self.coordinator.data
         if not data.status.output_status:
             return

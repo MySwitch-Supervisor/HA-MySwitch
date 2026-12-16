@@ -127,6 +127,11 @@ def _coordinator_for_entry(hass: HomeAssistant, entry_id: str) -> MySwitchCoordi
 async def _service_set_device_name(call: ServiceCall) -> None:
     """Rename the device (firmware ``name`` field; full config re-publish)."""
     coordinator = _coordinator_for_entry(call.hass, call.data["entry_id"])
+    if coordinator.pulse_in_flight:
+        raise HomeAssistantError(
+            "The device is briefly switching mode to apply a setting; "
+            "try again in a few seconds."
+        )
     coordinator.data.config.values["name"] = call.data["name"]
     await coordinator.publish_config()
 

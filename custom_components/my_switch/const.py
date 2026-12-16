@@ -149,4 +149,8 @@ SAFETY_MIN_MINUTES = 5
 SAFETY_MAX_MINUTES = 720
 DEFAULT_SAFETY_TIMEOUT_MINUTES = 60
 
+# How long the device is held in Timer mode when the cut-off is changed, so
+# the firmware rebuilds its eco/safety tasks and re-reads the new value.
+DEVICE_TYPE_PULSE_SECONDS = 15.0
+
 SERIAL_PATTERN = r"^[0-9A-Fa-f]{12}$"

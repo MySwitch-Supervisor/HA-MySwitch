@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import (
     CONNECTION_NETWORK_MAC,
     DeviceInfo,
@@ -65,6 +67,25 @@ class MySwitchEntity(CoordinatorEntity):
     @property
     def available(self) -> bool:
         return self.coordinator.data.online
+
+    @property
+    def _pulse_locked(self) -> bool:
+        """True while a device-type pulse locks out user control.
+
+        The firmware briefly flips the device to Timer and back to re-apply
+        a new ``safetyTimeout``; during that window the relay state and the
+        device type are both in flux, so every writable entity is disabled
+        (see each entity's available/service methods).
+        """
+        return self.coordinator.pulse_in_flight
+
+    @callback
+    def _async_raise_if_pulse_locked(self) -> None:
+        if self.coordinator.pulse_in_flight:
+            raise HomeAssistantError(
+                "The device is briefly switching mode to apply a setting; "
+                "try again in a few seconds."
+            )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
